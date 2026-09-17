@@ -1,24 +1,45 @@
 import logging
-from datetime import datetime
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy import (
     Column, Integer, String, DateTime,
     UniqueConstraint, create_engine,
+    desc, or_,
 )
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from tenacity import (
+    retry, retry_if_exception_type, stop_after_attempt, wait_fixed,
+)
+
+logger = logging.getLogger(__name__)
+
+PID_SUFFIX_LENGTH = 5
+MAX_V3_ATTEMPTS = 10
+DEFAULT_ENGINE_ARGS = {"pool_size": 10, "max_overflow": 20}
+MAX_FILENAME_LENGTH = 80
 
 Base = declarative_base()
 
-logging.basicConfig()
-logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
-logging.getLogger("sqlalchemy.pool").setLevel(logging.DEBUG)
+
+def utcnow():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def pid_prefix(pid):
+    if not pid or len(pid) <= PID_SUFFIX_LENGTH:
+        return ""
+    return pid[:-PID_SUFFIX_LENGTH]
 
 
 class RegistrationError(Exception):
     ...
+
+
+class RegistrationConflict(RegistrationError):
+    """Violação de unicidade — vale a pena tentar de novo."""
 
 
 class PidVersion(Base):
@@ -62,17 +83,20 @@ class NewPidVersion(Base):
 
 
 class Manager:
-    def __init__(self, name, timeout=None, _engine_args={}):
+    def __init__(self, name, timeout=None, _engine_args=None, create_tables=False):
         self._name = name
-        self._engine_args = {"pool_timeout": timeout} if timeout else {}
-        self._engine_args.update({"pool_size": 10, "max_overflow": 20})
-        self._engine_args.update(_engine_args)
+        self._engine_args = dict(DEFAULT_ENGINE_ARGS)
+        if timeout:
+            self._engine_args["pool_timeout"] = timeout
+        self._engine_args.update(_engine_args or {})
+        self._create_tables = create_tables
         self.setup()
 
     def setup(self):
         self._engine = create_engine(
-            self._name, logging_name='pid_manager', **self._engine_args)
-        Base.metadata.create_all(self._engine)
+            self._name, logging_name="pid_manager", **self._engine_args)
+        if self._create_tables:
+            Base.metadata.create_all(self._engine)
         self.Session = sessionmaker(bind=self._engine)
 
     @contextmanager
@@ -82,211 +106,190 @@ class Manager:
         try:
             yield session
             session.commit()
+        except IntegrityError as e:
+            session.rollback()
+            raise RegistrationConflict("Conflito de unicidade: %s" % e)
         except SQLAlchemyError as e:
             session.rollback()
-            raise RegistrationError("Rollback: %s" % str(e))
+            raise RegistrationError("Rollback: %s" % e)
+        except Exception:
+            session.rollback()
+            raise
         finally:
             session.close()
 
     @staticmethod
     def _format_record(registered):
-        if registered:
-            result = {
-                "v3": registered.v3,
-                "v2": registered.v2,
-            }
-            if hasattr(registered, 'created'):
-                result.update(
-                    {
-                        "aop": registered.aop,
-                        "doi": registered.doi,
-                        "status": registered.status,
-                        "filename": registered.filename,
-                        "created": registered.created,
-                        "updated": registered.updated,
-                    }
-                )
-            return result
+        if not registered:
+            return None
+        result = {"v3": registered.v3, "v2": registered.v2}
+        if isinstance(registered, NewPidVersion):
+            result.update({
+                "aop": registered.aop,
+                "doi": registered.doi,
+                "status": registered.status,
+                "filename": registered.filename,
+                "created": registered.created,
+                "updated": registered.updated,
+            })
+        return result
+
+    @retry(
+        retry=retry_if_exception_type(RegistrationError),
+        stop=stop_after_attempt(3),
+        wait=wait_fixed(0.2),
+        reraise=True,
+    )
+    def _manage_once(self, v2, v3, aop, filename, doi, status, generate_v3):
+        with self.session_scope() as session:
+            registered = self.get_registered(session, v2, filename, doi, aop)
+            found = self._format_record(registered) if registered else None
+            saved = self.save(
+                session, registered, v2, v3, aop, filename, doi, status, generate_v3
+            )
+        return found, saved
 
     def manage(self, v2, v3, aop, filename, doi, status, generate_v3):
         """
-        Obtém registro consultando por v2, aop, doi, filename
-        Cria / atualiza o registro
+        Obtém registro consultando por v2, aop, doi, filename.
+        Cria / atualiza o registro.
         Retorna dicionário cujas chaves são:
-            input, found, saved, error, warning
+            input, registered, saved, error, warning
         """
         result = {
             "input": {
-                "v3": v3,
-                "v2": v2,
-                "aop": aop,
-                "doi": doi,
-                "filename": filename,
-                "status": status,
+                "v3": v3, "v2": v2, "aop": aop,
+                "doi": doi, "filename": filename, "status": status,
             }
         }
-        saved = None
-        try:
-            if not v2:
-                raise ValueError("Manager.manage requires parameters: v2")
-            with self.session_scope() as session:
-                # obtém o registro
-                registered = None
-                if not registered:
-                    registered = self._get_record(
-                        session, v2, filename, doi, aop)
-                if not registered:
-                    registered = self._get_record_old(session, v2, aop)
-                if registered:
-                    result['registered'] = self._format_record(registered)
-
-                # guarda o registro
-                if len(filename) > 80:
-                    result['warning'] = {"filename": filename}
-                if registered:
-                    if not hasattr(registered, 'created'):
-                        # versão anterior do schema (v2, v3),
-                        # então registrar no novo schema
-                        saved = self._register(
-                            session, v2, registered.v3, aop,
-                            filename, doi, status)
-                    else:
-                        # já está registraddo no schema novo,
-                        # então fazer atualização
-                        saved = self._register(
-                            session, v2, v3, aop,
-                            filename, doi, status, registered)
-                else:
-                    saved = self._register(
-                        session, v2,
-                        self.get_unique_v3(session, v3, generate_v3),
-                        aop, filename, doi, status)
-                if saved:
-                    result['saved'] = saved
-        except RegistrationError as e:
-            result['error'] = str(e)
-        except Exception as e:
-            result['error'] = str(e)
-        finally:
+        if not v2:
+            result["error"] = "Manager.manage requires parameters: v2"
             return result
 
-    def get_unique_v3(self, session, v3, generate_v3):
-        unique_v3 = v3 or generate_v3()
-        while True:
-            exist = bool(
-                session.query(NewPidVersion).filter_by(v3=unique_v3).first() or
-                session.query(PidVersion).filter_by(v3=unique_v3).first()
+        filename = filename or ""
+        if len(filename) > MAX_FILENAME_LENGTH:
+            result["warning"] = {"filename": filename}
+            filename = filename[:MAX_FILENAME_LENGTH]
+
+        saved = None
+        try:
+            found, saved = self._manage_once(
+                v2, v3, aop, filename, doi, status, generate_v3,
             )
-            if not exist:
-                return unique_v3
-            unique_v3 = generate_v3()
+        except Exception as e:
+            logger.exception("Erro ao registrar v2=%s filename=%s", v2, filename)
+            result["error"] = "%s: %s" % (type(e).__name__, e)
+            return result
+
+        if found:
+            result["registered"] = found
+        if saved:
+            result["saved"] = saved
+        return result
+
+    def get_registered(self, session, v2, filename, doi, aop):
+        return (
+            self._get_record(session, v2, filename, doi, aop)
+            or self._get_record_old(session, v2, aop)
+        )
+
+    def save(self, session, registered, v2, v3, aop, filename, doi, status, generate_v3):
+        row = None
+        if registered:
+            pid_v3 = registered.v3
+            if isinstance(registered, NewPidVersion):
+                row = registered
+        else:
+            pid_v3 = self.get_unique_v3(session, v3, generate_v3)
+        return self._register(
+            session, v2, pid_v3, aop, filename, doi, status, row
+        )
 
     def _register(self, session, v2, v3, aop, filename, doi, status, row=None):
-        filename = filename[:80]
-        prefix_v2 = v2 and v2[:-5] or ""
-        prefix_aop = aop and aop[:-5] or ""
-        if row:
-            # update
-            data = {
-                "v2": v2,
-                "v3": v3 or row.v3,
-                "aop": aop or row.aop,
-                "doi": doi or row.doi,
-                "filename": filename or row.filename,
-                "status": status or row.status,
-                "prefix_aop": prefix_aop or row.prefix_aop,
-                "prefix_v2": prefix_v2 or row.prefix_v2,
-            }
-            session.query(NewPidVersion).filter(
-                NewPidVersion.id == row.id).update(data)
-            return data
+        filename = (filename or "")[:MAX_FILENAME_LENGTH]
+        prefix_v2 = pid_prefix(v2)
+        prefix_aop = pid_prefix(aop)
+
+        if row is None:
+            row = NewPidVersion(v2=v2, v3=v3)
+            session.add(row)
         else:
-            # create
-            data = NewPidVersion(
-                v2=v2,
-                v3=v3,
-                aop=aop or "",
-                filename=filename or "",
-                doi=doi or "",
-                status=status or "",
-                prefix_aop=prefix_aop,
-                prefix_v2=prefix_v2,
-            )
-            session.add(data)
-            return self._format_record(data)
+            row.v2 = v2
+            row.v3 = v3 or row.v3
 
-    def _get_record_by_v3(self, session, v3, v2, filename, doi, aop):
-        if not v3:
-            return
+        row.aop = aop or row.aop or ""
+        row.doi = doi or row.doi or ""
+        row.filename = filename or row.filename or ""
+        row.status = status or row.status or ""
+        row.prefix_v2 = prefix_v2 or row.prefix_v2 or ""
+        row.prefix_aop = prefix_aop or row.prefix_aop or ""
 
-        for rec in session.query(NewPidVersion).filter_by(v3=v3).all():
-            if filename and filename == rec.filename:
-                return rec
-            if doi and doi == rec.doi:
-                return rec
-            if aop and aop in (rec.v2, rec.aop):
-                return rec
-            if v2 and v2 in (rec.v2, rec.aop):
-                return rec
+        session.flush()
+        return self._format_record(row)
 
-        for rec in session.query(PidVersion).filter_by(v3=v3).all():
-            if aop and aop == rec.v2:
-                return rec
-            if v2 and v2 == rec.v2:
-                return rec
+    def get_unique_v3(self, session, v3, generate_v3):
+        candidate = v3 or generate_v3()
+        for _ in range(MAX_V3_ATTEMPTS):
+            if not self._v3_exists(session, candidate):
+                return candidate
+            candidate = generate_v3()
+        raise RegistrationError(
+            "Não foi possível gerar v3 único em %d tentativas" % MAX_V3_ATTEMPTS)
+
+    @staticmethod
+    def _v3_exists(session, v3):
+        return bool(
+            session.query(NewPidVersion.id).filter_by(v3=v3).first()
+            or session.query(PidVersion.id).filter_by(v3=v3).first()
+        )
 
     def _get_record(self, session, v2, filename, doi, aop):
-        record = None
+        filters = []
+
         if filename:
-            if not record and doi:
-                record = session.query(NewPidVersion).filter_by(
-                    doi=doi, filename=filename
-                ).first()
-            if not record and aop:
-                prefix = aop[:-5]
-                record = (
-                    session.query(NewPidVersion).filter_by(
-                        prefix_v2=prefix, filename=filename
-                    ).first() or
-                    session.query(NewPidVersion).filter_by(
-                        prefix_aop=prefix, filename=filename
-                    ).first()
+            if doi:
+                filters.append(
+                    (NewPidVersion.doi == doi) & (NewPidVersion.filename == filename)
                 )
-            if not record and v2:
-                prefix = v2[:-5]
-                record = (
-                    session.query(NewPidVersion).filter_by(
-                        prefix_v2=prefix, filename=filename
-                    ).first() or
-                    session.query(NewPidVersion).filter_by(
-                        prefix_aop=prefix, filename=filename
-                    ).first()
-                )
-        if not record and doi:
-            record = session.query(NewPidVersion).filter_by(doi=doi).first()
-        if not record and aop:
-            record = (
-                session.query(NewPidVersion).filter_by(v2=aop).first() or
-                session.query(NewPidVersion).filter_by(aop=aop).first()
-            )
-        if not record and v2:
-            record = (
-                session.query(NewPidVersion).filter_by(v2=v2).first() or
-                session.query(NewPidVersion).filter_by(aop=v2).first()
-            )
-        return record
+            for pid in (aop, v2):
+                prefix = pid_prefix(pid)
+                if prefix:
+                    filters.append(
+                        (NewPidVersion.prefix_v2 == prefix)
+                        & (NewPidVersion.filename == filename)
+                    )
+                    filters.append(
+                        (NewPidVersion.prefix_aop == prefix)
+                        & (NewPidVersion.filename == filename)
+                    )
+
+        if doi:
+            filters.append(NewPidVersion.doi == doi)
+        if aop:
+            filters.append(NewPidVersion.v2 == aop)
+            filters.append(NewPidVersion.aop == aop)
+        if v2:
+            filters.append(NewPidVersion.v2 == v2)
+            filters.append(NewPidVersion.aop == v2)
+
+        if not filters:
+            return None
+
+        # Aplica os filtros OR, ordena do mais recente para o mais antigo e pega o primeiro
+        return (
+            session.query(NewPidVersion)
+            .filter(or_(*filters))
+            .order_by(desc(NewPidVersion.updated))
+            .first()
+        )
 
     def _get_record_old(self, session, v2, aop):
-        i = 0
-        record = None
-        if aop:
-            for rec in session.query(PidVersion).filter_by(v2=aop).all():
-                if rec.id > i:
-                    i = rec.id
-                    record = rec
-        if v2:
-            for rec in session.query(PidVersion).filter_by(v2=v2).all():
-                if rec.id > i:
-                    i = rec.id
-                    record = rec
-        return record
+        pids = [pid for pid in (aop, v2) if pid]
+        if not pids:
+            return None
+        return (
+            session.query(PidVersion)
+            .filter(PidVersion.v2.in_(pids))
+            .order_by(PidVersion.id.desc())
+            .first()
+        )
